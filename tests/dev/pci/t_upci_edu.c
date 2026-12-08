@@ -92,9 +92,18 @@
 #define EDU_REG_DMA_CMD		0x98	/* 4 bytes, RW: command / start */
 
 #define EDU_DMA_START		(1U << 0)
-#define EDU_DMA_TO_DEVICE	(0U << 1)
-#define EDU_DMA_FROM_DEVICE	(1U << 1)
+#define EDU_DMA_TO_DEVICE	(0U << 1)	/* host RAM -> device buffer */
+#define EDU_DMA_FROM_DEVICE	(1U << 1)	/* device buffer -> host RAM */
 #define EDU_DMA_INTR_EN		(1U << 2)
+
+/*
+ * edu DMA engine geometry (QEMU hw/misc/edu.c): every transfer has one
+ * side inside the device's fixed 4KB internal buffer addressed as
+ * guest-physical [0x40000, 0x41000), and the other side at a host
+ * physical address clamped to the device's 28-bit dma_mask.
+ */
+#define EDU_DMA_BUF_BASE	0x40000ULL
+#define EDU_DMA_BUF_SIZE	0x1000
 
 /* edu DMA engine addressing limit: 28 bits (256 MiB) */
 #define EDU_DMA_BOUNDARY	0x10000000ULL
@@ -286,7 +295,7 @@ run_session(const char *devpath)
 	printf("    DMA handle=%u bus_addr=0x%016llx\n",
 	    dma_req.dma_handle, (unsigned long long)dma_req.bus_addr);
 	CHECK((uint64_t)dma_req.bus_addr + dma_sz <= EDU_DMA_BOUNDARY,
-	    "DMA extent bounded to 28-bit addressing (< 256 MiB)");
+	    "DMA extent bounded to the edu 28-bit dma_mask (< 256 MiB)");
 
 	dma_buf = mmap(NULL, dma_sz, PROT_READ | PROT_WRITE, MAP_SHARED,
 	    fd, (off_t)dma_req.mmap_offset);
@@ -296,7 +305,7 @@ run_session(const char *devpath)
 	}
 	CHECK(dma_buf != MAP_FAILED, "DMA extent mapped into userland");
 
-	snprintf(dma_buf, dma_sz, "upci(4) revocable DMA pattern 0x42");
+	snprintf(dma_buf, 512, "upci(4) revocable DMA pattern 0x42");
 
 	memset(&sync_req, 0, sizeof(sync_req));
 	sync_req.dma_handle = dma_req.dma_handle;
@@ -305,14 +314,37 @@ run_session(const char *devpath)
 	sync_req.length = dma_sz;
 	CHECK(ioctl(fd, UPCI_IOC_DMA_SYNC, &sync_req) == 0, "DMA sync accepted");
 
-	/* Program the edu DMA engine: copy 512 bytes inside the extent. */
+	/*
+	 * Round-trip through the edu internal 4KB buffer:
+	 * 1) host RAM -> device buffer (device reads our extent),
+	 * 2) device buffer -> host RAM (device writes back into our
+	 *    extent 2048 bytes further on).
+	 * The engine completes asynchronously (QEMU virtual timer); the
+	 * busy bit clears when the transfer is done.
+	 */
 	edu_write64(bar0, EDU_REG_DMA_SRC, dma_req.bus_addr);
-	edu_write64(bar0, EDU_REG_DMA_DST, dma_req.bus_addr + 2048);
+	edu_write64(bar0, EDU_REG_DMA_DST, EDU_DMA_BUF_BASE);
 	edu_write64(bar0, EDU_REG_DMA_CNT, 512);
-	edu_write32(bar0, EDU_REG_DMA_CMD, EDU_DMA_START | EDU_DMA_FROM_DEVICE);
-	do {
-		status = edu_read32(bar0, EDU_REG_DMA_CMD);
-	} while (status & EDU_DMA_START);
+	edu_write32(bar0, EDU_REG_DMA_CMD, EDU_DMA_START | EDU_DMA_TO_DEVICE);
+	{
+		uint64_t deadline = now_ms() + 5000;
+		do {
+			status = edu_read32(bar0, EDU_REG_DMA_CMD);
+		} while ((status & EDU_DMA_START) != 0 && now_ms() < deadline);
+		CHECK((status & EDU_DMA_START) == 0, "host->device DMA completed");
+
+		edu_write64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_BASE);
+		edu_write64(bar0, EDU_REG_DMA_DST, dma_req.bus_addr + 2048);
+		edu_write64(bar0, EDU_REG_DMA_CNT, 512);
+		edu_write32(bar0, EDU_REG_DMA_CMD,
+		    EDU_DMA_START | EDU_DMA_FROM_DEVICE);
+		deadline = now_ms() + 5000;
+		do {
+			status = edu_read32(bar0, EDU_REG_DMA_CMD);
+		} while ((status & EDU_DMA_START) != 0 && now_ms() < deadline);
+		CHECK((status & EDU_DMA_START) == 0, "device->host DMA completed");
+	}
+
 	memset(&sync_req, 0, sizeof(sync_req));
 	sync_req.dma_handle = dma_req.dma_handle;
 	sync_req.ops = UPCI_SYNC_POSTREAD;
@@ -320,7 +352,7 @@ run_session(const char *devpath)
 	sync_req.length = dma_sz;
 	(void)ioctl(fd, UPCI_IOC_DMA_SYNC, &sync_req);
 	CHECK(memcmp(dma_buf, dma_buf + 2048, 512) == 0,
-	    "bus-mastered DMA copy verified");
+	    "bus-mastered DMA round-trip verified");
 
 	/* --- Mapping survival over close(2) + rival open(2) EBUSY --- */
 	fd2 = open(devpath, O_RDWR);

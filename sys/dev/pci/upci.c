@@ -134,7 +134,14 @@ static int	upci_detach(device_t, int);
 CFATTACH_DECL_NEW(upci, sizeof(struct upci_softc),
     upci_match, upci_attach, upci_detach, NULL);
 
+/*
+ * The cfdriver is generated in ioconf.c when built into a kernel;
+ * CFDRIVER_DECL provides it for loadable module builds.
+ */
+extern struct cfdriver upci_cd;
+#ifdef _MODULE
 CFDRIVER_DECL(upci, DV_DULL, NULL);
+#endif
 
 static dev_type_open(upci_open);
 static dev_type_close(upci_close);
@@ -454,7 +461,7 @@ upci_slow_reclaim_worker(struct work *wk, void *arg)
 		ls->l_vmspace = NULL;
 	}
 	ls->l_proc = NULL;
-	ls->l_fd_refcnt = 0;
+	/* l_fd_refcnt tracks open descriptors; managed by open/close only. */
 
 	/*
 	 * Class R3 has no verifiable reset: permanent quarantine.
@@ -706,12 +713,14 @@ upci_attach(device_t parent, device_t self, void *aux)
 	sc->sc_next_handle = 1;
 
 	/*
-	 * Bounded DMA arena tag.  The QEMU edu device performs 28-bit DMA;
-	 * every userland DMA extent is allocated below that limit so a
-	 * device can never reference host memory outside its addressing
-	 * window.
+	 * Bounded DMA arena tag, strictly matching the device's hardware
+	 * addressing capability: the QEMU edu device clamps every host
+	 * memory address it masters to a 28-bit mask (dma_mask =
+	 * (1 << 28) - 1).  Every userland DMA extent is allocated below
+	 * that limit, so the device can never reference host memory
+	 * outside its addressing window.
 	 */
-	error = bus_dmatag_subregion(pa->pa_dmat, 0, 0x0fffffff,
+	error = bus_dmatag_subregion(pa->pa_dmat, 0, 0x10000000,
 	    &sc->sc_dmat, 0);
 	if (error != 0) {
 		aprint_error_dev(self, "cannot create bounded DMA tag\n");
@@ -767,6 +776,20 @@ upci_attach(device_t parent, device_t self, void *aux)
 		size = pchild->c_range[crange].r_size;
 		flags = pchild->c_range[crange].r_flags;
 		crange++;
+
+		if (base == 0) {
+			/*
+			 * Unassigned BAR (e.g. a device hot-added at
+			 * runtime, after firmware resource assignment
+			 * ran): fail closed rather than expose a
+			 * bogus mapping.
+			 */
+			aprint_error_dev(self,
+			    "BAR %d unassigned (hot-added device?); refusing to attach\n",
+			    baridx);
+			error = ENXIO;
+			goto fail1;
+		}
 
 		bar->bar_index = baridx;
 		bar->bar_base = base;
@@ -968,13 +991,10 @@ upci_close(dev_t dev, int flag, int mode, struct lwp *l)
 		return ENXIO;
 
 	mutex_enter(&sc->sc_lock);
-	if (sc->sc_state != UPCI_STATE_ACTIVE) {
-		mutex_exit(&sc->sc_lock);
-		return 0;
-	}
 	KASSERT(sc->sc_lease.l_fd_refcnt > 0);
 	sc->sc_lease.l_fd_refcnt--;
-	if (sc->sc_lease.l_fd_refcnt > 0) {
+	if (sc->sc_state != UPCI_STATE_ACTIVE ||
+	    sc->sc_lease.l_fd_refcnt > 0) {
 		mutex_exit(&sc->sc_lock);
 		return 0;
 	}
@@ -1030,6 +1050,8 @@ upci_ioctl(dev_t dev, u_long cmd, void *data, int flag, struct lwp *l)
 
 	case UPCI_IOC_CLAIM: {
 		struct upci_claim_req *req = data;
+		struct upci_devinfo *di0 = &sc->sc_info;
+		off_t latch_off;
 		struct uvm_object *uobj;
 
 		mutex_enter(&sc->sc_lock);
@@ -1056,13 +1078,16 @@ upci_ioctl(dev_t dev, u_long cmd, void *data, int flag, struct lwp *l)
 
 		/*
 		 * Latch the per-device uvm_device object so the Fast Fence
-		 * can later identify this session's VM map entries by
-		 * object identity.  This must run while the lease is
-		 * ACTIVE (the mmap access check only accepts valid
-		 * extents of the owner's vmspace).
+		 * can later identify this session's VM map entries by object
+		 * identity.  This must run while the lease is ACTIVE (the
+		 * mmap access check only accepts valid encoded extents of
+		 * the owner's vmspace), and must pass an offset that decodes
+		 * to a real extent page: use page 0 of BAR 0.
 		 */
+		KASSERT(di0->bars[0].bar_size >= PAGE_SIZE);  /* attach-time invariant */
+		latch_off = (off_t)UPCI_MMAP_OFFSET(UPCI_EXTENT_BAR, 0, 0);
 		uobj = udv_attach(dev, VM_PROT_READ | VM_PROT_WRITE,
-		    0, PAGE_SIZE);
+		    latch_off, PAGE_SIZE);
 		if (uobj == NULL) {
 			aprint_error_dev(sc->sc_dev,
 			    "claim: cannot latch device VM object\n");
@@ -1301,7 +1326,7 @@ upci_mmap(dev_t dev, off_t off, int prot)
 		if (di->bars[handle].bar_size == 0 ||
 		    ooff >= di->bars[handle].bar_size)
 			return (paddr_t)-1;
-		if ((prot & VM_PROT_EXEC) != 0)
+		if ((prot & VM_PROT_EXECUTE) != 0)
 			return (paddr_t)-1;
 		/* Cached bus_space flags carry PREFETCHABLE/LINEAR. */
 		pa = bus_space_mmap(sc->sc_memt, di->bars[handle].bar_base,
