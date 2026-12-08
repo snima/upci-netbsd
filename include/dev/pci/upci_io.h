@@ -162,7 +162,7 @@ struct upci_dma_sync_req {
  */
 struct upci_intr_req {
 	uint32_t	vector;		/* MSI/MSI-X vector index (0 for legacy) */
-	int		eventfd;	/* kqueue / eventfd descriptor for signaled IRQ */
+	int		kqueue_fd;	/* kqueue-monitored descriptor for IRQ signaling */
 };
 
 /*
@@ -176,5 +176,6 @@ struct upci_intr_req {
 #define UPCI_IOC_DMA_SYNC	_IOW('U', 6, struct upci_dma_sync_req)
 #define UPCI_IOC_ATTACH_INTR	_IOW('U', 7, struct upci_intr_req)
 #define UPCI_IOC_RESET_DEVICE	_IO('U', 8)
+#define UPCI_IOC_REVOKE		_IO('U', 9)
 
 #endif /* !_DEV_PCI_UPCI_IO_H_ */

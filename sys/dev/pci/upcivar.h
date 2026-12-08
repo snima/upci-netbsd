@@ -68,7 +68,7 @@ struct upci_msix_entry {
 	int			vector_idx;
 	pci_intr_handle_t	ih;
 	void			*intr_cookie;
-	void			*eventfd_ctx;	/* Signal sink for userland wake */
+	void			*knote_ctx;	/* kqueue note used to wake userland */
 };
 
 /*
