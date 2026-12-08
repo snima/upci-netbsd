@@ -29,9 +29,20 @@
 #ifndef _DEV_PCI_UPCIVAR_H_
 #define _DEV_PCI_UPCIVAR_H_
 
+#include <sys/param.h>
 #include <sys/types.h>
 #include <sys/queue.h>
-#include "include/dev/pci/upci_io.h"
+#include <sys/bus.h>
+
+#include <dev/pci/pcivar.h>
+#include <dev/pci/upci_io.h>
+
+/*
+ * Maximum number of VM map ranges the Fast Fence collects in a single
+ * scan pass (Phase A) before applying protection (Phase B).
+ */
+#define UPCI_MAX_EXTENTS	64
+#define UPCI_MAX_DMA_SEGS	4
 
 /*
  * Unified Extent Descriptor
@@ -55,8 +66,9 @@ struct upci_extent {
 	bus_addr_t		bus_addr;	/* Bus-visible address */
 	void			*kva;		/* Kernel virtual mapping (if allocated) */
 	bus_dmamap_t		dmamap;		/* NetBSD bus_dmamap handle */
-	bus_dma_segment_t	segs[1];
+	bus_dma_segment_t	segs[UPCI_MAX_DMA_SEGS];
 	int			nsegs;
+	bool			quarantined;	/* Poisoned; never recycled */
 };
 
 LIST_HEAD(upci_extent_list, upci_extent);
@@ -72,13 +84,30 @@ struct upci_msix_entry {
 };
 
 /*
+ * Capability Session Lease
+ *
+ * Bound to the claiming process's vmspace.  Holds a strong reference on
+ * the vmspace (uvmspace_addref(9)) and on the device's uvm_device object
+ * so the Fast Fence can identify its VM map entries by object identity
+ * even after the owning process has exited.
+ */
+struct upci_lease {
+	struct proc		*l_proc;	/* Claiming process */
+	struct vmspace		*l_vmspace;	/* Bound vmspace (strong ref) */
+	struct uvm_object	*l_uobj;	/* Latched uvm_device object */
+	struct timespec		l_fence_time;	/* Fast Fence Stage 1A timestamp */
+	int			l_fd_refcnt;	/* Open descriptor count */
+};
+
+/*
  * Software State for upci(4) instance
  */
 struct upci_softc {
 	device_t		sc_dev;
 	pci_chipset_tag_t	sc_pc;
 	pcitag_t		sc_tag;
-	bus_dma_tag_t		sc_dmat;
+	bus_space_tag_t		sc_memt;	/* MMIO bus space tag */
+	bus_dma_tag_t		sc_dmat;	/* Bounded DMA tag (device addressing limits) */
 
 	/* Synchronization lock and condition variable */
 	kmutex_t		sc_lock;
@@ -87,14 +116,10 @@ struct upci_softc {
 	/* Capability lease state machine */
 	enum upci_lease_state	sc_state;
 	enum upci_reset_type	sc_reset_type;
-	unsigned int		sc_drain_timeout_ms;	/* τ in milliseconds */
+	unsigned int		sc_drain_timeout_ms;	/* Drain timeout in ms */
 
-	/* Active owner credentials & lifecycle counters */
-	struct proc		*sc_owner_proc;
-	struct vmspace		*sc_owner_vm;
-	uint64_t		sc_lease_token;
-	int			sc_open_refcnt;		/* Open file descriptor count */
-	int			sc_mmap_refcnt;		/* Active mapped extent count */
+	/* Active session lease */
+	struct upci_lease	sc_lease;
 
 	/* Unified Extent Map */
 	struct upci_extent_list	sc_extents;
@@ -102,6 +127,7 @@ struct upci_softc {
 
 	/* Hardware resource geometry */
 	struct upci_devinfo	sc_info;
+	int			sc_bar_bsflags[UPCI_MAX_BARS]; /* bus_space mmap flags per BAR */
 	int			sc_pcie_cap_off;	/* Offset to PCIe Cap Regs */
 	int			sc_msix_cap_off;	/* Offset to MSI-X Cap Regs */
 
