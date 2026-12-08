@@ -33,4 +33,21 @@ make
 
 ## Status
 
-Work in progress (ABI headers, kernel softc design, and QEMU `edu` test harness). Kernel implementation (`sys/dev/pci/upci.c`) and `librumpdev_pci` integration are under active development.
+**Milestone M1 complete** — the kernel broker (`sys/dev/pci/upci.c`) is implemented
+and verified end-to-end on NetBSD-current (11.99.11, amd64) inside a QEMU VM
+against the educational PCI device (`0x1234:0x11e8`), via
+`port/apply-to-tree.sh` integration (files.pci registration, char major 368,
+UPCI kernel configuration).
+
+Verified live: exclusive vmspace-bound lease, BAR0 MMIO (invert and factorial
+engines), coherent DMA arenas bounded to the device's 28-bit `dma_mask` with
+verified bus-mastered round-trips, mmap survival over `close(2)`, rival
+`open(2)` EBUSY, ~1 ms caller-context Fast Fence (Bus Master cutoff,
+object-filtered `VM_PROT_NONE` severance with `set_max=TRUE`, config read-back
+barrier, asynchronous reclaim), SIGSEGV guards on revoked BAR/DMA extents,
+`mprotect(2)` resurrection denied, Class R3 quarantine (EIO) after session
+close or holder crash, and slot power-cycle recovery back to `QUIESCENT`.
+
+`librumpdev_pci` integration, the PCIe reset ladder (Transactions Pending
+drain, FLR, D3hot, post-reset restoration) and interrupt delivery via kqueue
+remain for the next milestone.
