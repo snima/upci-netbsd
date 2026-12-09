@@ -1,7 +1,7 @@
 /*	$NetBSD$	*/
 
 /*-
- * Copyright (c) 2026 NetBSD upci(4) Contributors.
+ * Copyright (c) 2026 Nima Sahraneshinsamani.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
