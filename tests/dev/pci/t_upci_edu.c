@@ -61,7 +61,6 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -94,7 +93,6 @@
 #define EDU_DMA_START		(1U << 0)
 #define EDU_DMA_TO_DEVICE	(0U << 1)	/* host RAM -> device buffer */
 #define EDU_DMA_FROM_DEVICE	(1U << 1)	/* device buffer -> host RAM */
-#define EDU_DMA_INTR_EN		(1U << 2)
 
 /*
  * edu DMA engine geometry (QEMU hw/misc/edu.c): every transfer has one
@@ -221,7 +219,6 @@ run_session(const char *devpath)
 	uint32_t magic, test_val, inverted, fact, status;
 	int fd, fd2;
 	const size_t dma_sz = 4096;
-	pthread_t th;
 
 	printf("=== upci(4) session verification: %s ===\n", devpath);
 
@@ -391,24 +388,17 @@ run_session(const char *devpath)
 		return -1;
 	}
 
-	/* The revoker thread shares our vmspace and the lease. */
-	{
-		struct revoke_ctx {
-			dev_t dev_unused;
-			int fd;
-			int latency_ms;
-		} ctx = { 0, fd, 0 };
-
-		(void)ctx.dev_unused;
-		t0 = now_ms();
-		CHECK(ioctl(fd, UPCI_IOC_REVOKE) == 0, "UPCI_IOC_REVOKE accepted");
-		t1 = now_ms();
-		printf("    Fast Fence caller-context latency: %lld ms\n",
-		    (unsigned long long)(t1 - t0));
-		CHECK(t1 - t0 <= FENCE_LATENCY_LIMIT_MS,
-		    "Fast Fence returns without blocking on hardware reset");
-	}
-	(void)th;
+	/*
+	 * Fast Fence revocation: UPCI_IOC_REVOKE executes the whole
+	 * synchronous fence in the caller's context; measure it.
+	 */
+	t0 = now_ms();
+	CHECK(ioctl(fd, UPCI_IOC_REVOKE) == 0, "UPCI_IOC_REVOKE accepted");
+	t1 = now_ms();
+	printf("    Fast Fence caller-context latency: %lld ms\n",
+	    (unsigned long long)(t1 - t0));
+	CHECK(t1 - t0 <= FENCE_LATENCY_LIMIT_MS,
+	    "Fast Fence returns without blocking on hardware reset");
 
 	/* Guarded access must trap immediately. */
 	CHECK(expect_fault((volatile const char *)bar0),

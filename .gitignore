@@ -1,0 +1,8 @@
+# Build artifacts
+*.o
+*.d
+tests/dev/pci/t_upci_edu
+
+# Local-only workspace notes; never part of the tree
+.agent-brief.md
+.gemini/

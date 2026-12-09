@@ -262,8 +262,7 @@ upci_offset_mapped(struct upci_softc *sc, uint64_t off, uint64_t size)
 
 int
 upci_extent_insert(struct upci_softc *sc, enum upci_extent_type type,
-    vaddr_t va, vsize_t sz, paddr_t pa, bus_addr_t ba,
-    struct upci_extent **out)
+    vsize_t sz, bus_addr_t ba, struct upci_extent **out)
 {
 	struct upci_extent *ext;
 
@@ -277,9 +276,7 @@ upci_extent_insert(struct upci_softc *sc, enum upci_extent_type type,
 	ext->handle = sc->sc_next_handle++;
 	if (ext->handle == 0)			/* handle 0 is reserved */
 		ext->handle = sc->sc_next_handle++;
-	ext->u_vaddr = va;
 	ext->size = sz;
-	ext->paddr = pa;
 	ext->bus_addr = ba;
 
 	LIST_INSERT_HEAD(&sc->sc_extents, ext, entry);
@@ -1067,9 +1064,6 @@ upci_ioctl(dev_t dev, u_long cmd, void *data, int flag, struct lwp *l)
 			error = EINVAL;
 			break;
 		}
-		if (req->timeout_ms != 0)
-			sc->sc_drain_timeout_ms = req->timeout_ms;
-
 		sc->sc_state = UPCI_STATE_ACTIVE;
 		sc->sc_lease.l_proc = l->l_proc;
 		sc->sc_lease.l_vmspace = l->l_proc->p_vmspace;
@@ -1172,7 +1166,7 @@ upci_ioctl(dev_t dev, u_long cmd, void *data, int flag, struct lwp *l)
 			error = EPERM;
 			break;
 		}
-		error = upci_extent_insert(sc, UPCI_EXTENT_DMA, 0, size, 0,
+		error = upci_extent_insert(sc, UPCI_EXTENT_DMA, size,
 		    segs[0].ds_addr, &ext);
 		if (error != 0) {
 			mutex_exit(&sc->sc_lock);

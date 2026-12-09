@@ -47,9 +47,11 @@
 /*
  * Unified Extent Descriptor
  *
- * Tracks every physical resource mapped into the driver process's vmspace.
- * Both PCI BAR mappings and coherent DMA ringbuffers are tracked here
- * to guarantee complete unmapping and TLB shootdown during Fast Fence.
+ * Tracks every physical resource exposed to the driver process.
+ * BAR extents describe the cached MMIO windows; DMA extents describe
+ * kernel-allocated bus_dmamem arenas.  User mappings are identified by
+ * object identity (the device's uvm_device object), not by tracking
+ * user virtual addresses.
  */
 enum upci_extent_type {
 	UPCI_EXTENT_BAR		= 1,	/* Device MMIO BAR window */
@@ -60,28 +62,15 @@ struct upci_extent {
 	LIST_ENTRY(upci_extent)	entry;
 	enum upci_extent_type	type;
 	uint32_t		handle;		/* Extent handle */
-	vaddr_t			u_vaddr;	/* User Virtual Address in owner vmspace */
 	vsize_t			size;		/* Size in bytes (page-aligned) */
-	paddr_t			paddr;		/* Physical base address */
 	bus_addr_t		bus_addr;	/* Bus-visible address */
-	void			*kva;		/* Kernel virtual mapping (if allocated) */
-	bus_dmamap_t		dmamap;		/* NetBSD bus_dmamap handle */
+	void			*kva;		/* Kernel virtual mapping (DMA) */
 	bus_dma_segment_t	segs[UPCI_MAX_DMA_SEGS];
 	int			nsegs;
 	bool			quarantined;	/* Poisoned; never recycled */
 };
 
 LIST_HEAD(upci_extent_list, upci_extent);
-
-/*
- * Interrupt Vector State
- */
-struct upci_msix_entry {
-	int			vector_idx;
-	pci_intr_handle_t	ih;
-	void			*intr_cookie;
-	void			*knote_ctx;	/* kqueue note used to wake userland */
-};
 
 /*
  * Capability Session Lease
@@ -116,7 +105,6 @@ struct upci_softc {
 	/* Capability lease state machine */
 	enum upci_lease_state	sc_state;
 	enum upci_reset_type	sc_reset_type;
-	unsigned int		sc_drain_timeout_ms;	/* Drain timeout in ms */
 
 	/* Active session lease */
 	struct upci_lease	sc_lease;
@@ -131,14 +119,9 @@ struct upci_softc {
 	int			sc_pcie_cap_off;	/* Offset to PCIe Cap Regs */
 	int			sc_msix_cap_off;	/* Offset to MSI-X Cap Regs */
 
-	/* Interrupt vectors */
-	struct upci_msix_entry	sc_msix[UPCI_MAX_MSIX_VECTORS];
-
-	/* Teardown workqueue & drain callout */
+	/* Teardown workqueue */
 	struct workqueue	*sc_wq;
 	struct work		sc_teardown_work;
-	callout_t		sc_drain_callout;
-	volatile bool		sc_drain_expired;
 };
 
 /*
@@ -161,8 +144,7 @@ bool	upci_hw_transactions_pending(struct upci_softc *sc);
 
 /* Unified Extent Map management */
 int	upci_extent_insert(struct upci_softc *sc, enum upci_extent_type type,
-	    vaddr_t va, vsize_t sz, paddr_t pa, bus_addr_t ba,
-	    struct upci_extent **out);
+	    vsize_t sz, bus_addr_t ba, struct upci_extent **out);
 void	upci_extent_remove(struct upci_softc *sc, struct upci_extent *ext);
 
 #endif /* !_DEV_PCI_UPCIVAR_H_ */
